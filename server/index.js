@@ -13,6 +13,32 @@ const HOST = parseArg("host", "0.0.0.0");
 const LOG_DIR = parseArg("log-dir", null);
 const TMUX_SESSION = parseArg("session", "claude");
 
+// ── logging ──
+
+const logPath = LOG_DIR ? path.resolve(LOG_DIR, `server-${dateStamp()}.log`) : null;
+
+function dateStamp() {
+  const d = new Date();
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
+function log(line) {
+  const entry = `${new Date().toISOString()} ${line}`;
+  console.log(entry);
+  if (!logPath) return;
+  try {
+    fs.appendFileSync(logPath, entry + "\n", "utf-8");
+  } catch {
+    try {
+      fs.mkdirSync(path.dirname(logPath), { recursive: true });
+      fs.appendFileSync(logPath, entry + "\n", "utf-8");
+    } catch {
+      console.error(`${new Date().toISOString()} [error] failed to write log`);
+    }
+  }
+}
+
 function sendToTmux(prompt) {
   return new Promise((resolve, reject) => {
     const load = spawn("tmux", ["load-buffer", "-"]);
@@ -44,23 +70,10 @@ function sendToTmux(prompt) {
   });
 }
 
-function logPrompt(prompt) {
-  const ts = new Date().toISOString().replace(/[:.]/g, "-");
-  console.log(`[${ts}] 反馈收到`);
-  console.log(prompt);
-  console.log("---");
-
-  if (LOG_DIR) {
-    const file = path.join(LOG_DIR, `feedback-${ts}.txt`);
-    fs.writeFileSync(file, prompt, "utf-8");
-    console.log(`[已写入日志] ${file}`);
-  }
-}
-
 const wss = new WebSocketServer({ host: HOST, port: PORT });
 
 wss.on("connection", (ws) => {
-  console.log("[WebSocket] 客户端已连接");
+  log("[WebSocket] 客户端已连接");
 
   ws.on("message", async (data) => {
     try {
@@ -79,14 +92,15 @@ wss.on("connection", (ws) => {
             return;
           }
 
-          logPrompt(prompt);
+          log(`[feedback] prompt=${JSON.stringify(prompt).slice(0, 200)}`);
+          log(`[feedback] full prompt:\n${prompt}`);
 
           try {
             await sendToTmux(prompt);
-            console.log("[已发送到 tmux]");
+            log("[tmux] 已发送到 tmux");
             ws.send(JSON.stringify({ type: "feedback_result", requestId, ok: true }));
           } catch (err) {
-            console.error("[发送失败]", err.message);
+            log(`[tmux] 发送失败: ${err.message}`);
             ws.send(JSON.stringify({ type: "feedback_result", requestId, ok: false, error: err.message }));
           }
           break;
@@ -101,13 +115,13 @@ wss.on("connection", (ws) => {
   });
 
   ws.on("close", () => {
-    console.log("[WebSocket] 客户端已断开");
+    log("[WebSocket] 客户端已断开");
   });
 
   ws.on("error", (err) => {
-    console.error("[WebSocket] 连接错误:", err.message);
+    log(`[WebSocket] 连接错误: ${err.message}`);
   });
 });
 
-console.log(`Call Your Claude WebSocket 服务已启动: ws://${HOST}:${PORT}`);
-console.log(`目标 tmux session: ${TMUX_SESSION}`);
+log(`[server] 已启动: ws://${HOST}:${PORT}`);
+log(`[server] 目标 tmux session: ${TMUX_SESSION}`);

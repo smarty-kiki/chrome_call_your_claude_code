@@ -1,7 +1,7 @@
 const MENU_ID = "feedback-helper";
 const DEFAULT_SERVER = "ws://127.0.0.1:12346";
 const KEEPALIVE_ALARM = "keepalive";
-const PING_TIMEOUT_MS = 5000;
+const PING_INTERVAL_MS = 30000;
 const MAX_RETRIES = 3;
 const RETRY_INTERVAL_MS = 15000;
 
@@ -12,6 +12,15 @@ let retryCount = 0;
 let nextRetryAt = null;
 let retryTimer = null;
 let connecting = false;
+let pingTimer = null;
+
+// Suppress WebSocket connection errors in DevTools console
+const origConsoleError = console.error;
+console.error = (...args) => {
+  const msg = args.join(" ");
+  if (/WebSocket|ws:/i.test(msg)) return;
+  origConsoleError.apply(console, args);
+};
 
 // ── badge ──
 
@@ -34,14 +43,27 @@ async function getServerUrl() {
   return serverUrl || DEFAULT_SERVER;
 }
 
+function isValidUrl(url) {
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "ws:" || parsed.protocol === "wss:";
+  } catch {
+    return false;
+  }
+}
+
 function setStatus(status) {
   if (currentStatus === status) return;
   currentStatus = status;
   updateBadge(status);
+  broadcastStatus();
+}
+
+function broadcastStatus() {
   broadcast({
     type: "status_update",
-    status,
-    retry: { retryCount, maxRetries: MAX_RETRIES, retryIntervalMs: RETRY_INTERVAL_MS, nextRetryAt },
+    status: currentStatus,
+    retry: getRetryState(),
   });
 }
 
@@ -50,74 +72,76 @@ function getRetryState() {
 }
 
 function connect() {
-  return new Promise(async (resolve) => {
+  return new Promise((resolve) => {
     if (ws) {
-      if (ws.readyState === WebSocket.OPEN) {
-        resolve(true);
-        return;
-      }
-      if (ws.readyState === WebSocket.CONNECTING) {
-        resolve(false);
-        return;
-      }
+      if (ws.readyState === WebSocket.OPEN) { resolve(true); return; }
+      if (ws.readyState === WebSocket.CONNECTING) { resolve(false); return; }
       try { ws.close(); } catch {}
       ws = null;
     }
 
-    const url = await getServerUrl();
-    setStatus("connecting");
-
-    try {
-      ws = new WebSocket(url);
-
-      ws.onopen = () => {
-        retryCount = 0;
-        nextRetryAt = null;
-        connecting = false;
-        setStatus("connected");
-        resolve(true);
-      };
-
-      ws.onmessage = (event) => {
-        try {
-          const msg = JSON.parse(event.data);
-          if (msg.type === "pong") return;
-          if (msg.type === "feedback_result" && msg.requestId) {
-            const pending = pendingRequests.get(msg.requestId);
-            if (pending) {
-              pending.resolve(msg);
-              pendingRequests.delete(msg.requestId);
-            }
-          }
-        } catch {}
-      };
-
-      ws.onclose = () => {
-        ws = null;
-        if (currentStatus === "connected") {
-          onConnectFailed();
-        } else if (connecting) {
-          onConnectFailed();
-        }
+    getServerUrl().then((url) => {
+      if (!isValidUrl(url)) {
+        onConnectFailed();
         resolve(false);
-      };
+        return;
+      }
 
-      ws.onerror = () => {};
-    } catch {
-      onConnectFailed();
-      resolve(false);
-    }
+      setStatus("connecting");
+
+      try {
+        ws = new WebSocket(url);
+
+        ws.onopen = () => {
+          retryCount = 0;
+          nextRetryAt = null;
+          connecting = false;
+          setStatus("connected");
+          startPing();
+          resolve(true);
+        };
+
+        ws.onmessage = (event) => {
+          try {
+            const msg = JSON.parse(event.data);
+            if (msg.type === "pong") return;
+            if (msg.type === "feedback_result" && msg.requestId) {
+              const pending = pendingRequests.get(msg.requestId);
+              if (pending) {
+                pending.resolve(msg);
+                pendingRequests.delete(msg.requestId);
+              }
+            }
+          } catch {}
+        };
+
+        ws.onclose = () => {
+          cancelPing();
+          ws = null;
+          if (currentStatus === "connected" || connecting) {
+            onConnectFailed();
+          }
+          resolve(false);
+        };
+
+        ws.onerror = (e) => { e.preventDefault(); };
+      } catch {
+        onConnectFailed();
+        resolve(false);
+      }
+    });
   });
 }
 
 function onConnectFailed() {
+  cancelPing();
   ws = null;
   retryCount++;
 
   if (retryCount >= MAX_RETRIES) {
     connecting = false;
     nextRetryAt = Date.now() + RETRY_INTERVAL_MS;
-    setStatus("error");
+    setStatus("disconnected");
     retryTimer = setTimeout(() => {
       retryCount = 0;
       nextRetryAt = null;
@@ -128,7 +152,8 @@ function onConnectFailed() {
   } else {
     retryTimer = setTimeout(() => {
       connect();
-    }, 1000);
+    }, 0);
+    broadcastStatus();
   }
 }
 
@@ -140,45 +165,50 @@ function cancelRetry() {
   nextRetryAt = null;
 }
 
-function ping() {
-  return new Promise((resolve) => {
-    if (!ws || ws.readyState !== WebSocket.OPEN) {
-      resolve(false);
-      return;
-    }
-    const timeout = setTimeout(() => resolve(false), PING_TIMEOUT_MS);
-    const handler = (event) => {
-      try {
-        const msg = JSON.parse(event.data);
-        if (msg.type === "pong") {
-          clearTimeout(timeout);
-          ws.removeEventListener("message", handler);
-          resolve(true);
-        }
-      } catch {}
-    };
-    ws.addEventListener("message", handler);
+// ── ping ──
+
+function startPing() {
+  cancelPing();
+  pingTimer = setInterval(() => {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
     ws.send(JSON.stringify({ type: "ping" }));
-  });
+  }, PING_INTERVAL_MS);
 }
 
-async function tryConnect() {
-  if (currentStatus === "connected" || connecting) return;
-
-  // Respect retry cooldown
-  if (nextRetryAt && nextRetryAt > Date.now()) return;
-
-  cancelRetry();
-  connecting = true;
-  retryCount = 0;
-  setStatus("connecting");
-  connect();
+function cancelPing() {
+  if (pingTimer !== null) {
+    clearInterval(pingTimer);
+    pingTimer = null;
+  }
 }
 
 // ── broadcast ──
 
 function broadcast(msg) {
   chrome.runtime.sendMessage(msg).catch(() => {});
+}
+
+// ── connect helpers ──
+
+async function tryConnect() {
+  if (currentStatus === "connected" || connecting) return;
+  if (nextRetryAt && nextRetryAt > Date.now()) return;
+  cancelRetry();
+  connecting = true;
+  retryCount = 0;
+  nextRetryAt = null;
+  setStatus("connecting");
+  connect();
+}
+
+async function autoConnect() {
+  if (currentStatus === "connected" || connecting) return;
+  const retry = getRetryState();
+  if (retry.nextRetryAt && retry.nextRetryAt > Date.now()) return;
+  const url = await getServerUrl();
+  if (url) {
+    tryConnect();
+  }
 }
 
 // ── messages ──
@@ -191,6 +221,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     }
     case "disconnect": {
       cancelRetry();
+      cancelPing();
       connecting = false;
       retryCount = 0;
       nextRetryAt = null;
@@ -203,6 +234,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     }
     case "check_connection": {
       cancelRetry();
+      cancelPing();
       connecting = false;
       retryCount = 0;
       nextRetryAt = null;
@@ -242,7 +274,7 @@ async function handleFeedbackSubmit(prompt, sendResponse) {
   }, 10000);
 }
 
-// ── install ──
+// ── install / startup ──
 
 chrome.runtime.onInstalled.addListener(async () => {
   const { serverUrl } = await chrome.storage.local.get("serverUrl");
@@ -256,37 +288,46 @@ chrome.runtime.onInstalled.addListener(async () => {
     contexts: ["selection"],
   });
 
-  tryConnect();
+  await ensureAlarm();
+  await autoConnect();
 });
 
-// ── startup ──
+chrome.runtime.onStartup.addListener(async () => {
+  await ensureAlarm();
+  await autoConnect();
+});
 
-chrome.runtime.onStartup.addListener(() => {
-  tryConnect();
+// ── config change → reconnect ──
+
+chrome.storage.onChanged.addListener(async (changes) => {
+  if (changes.serverUrl) {
+    cancelRetry();
+    cancelPing();
+    connecting = false;
+    retryCount = 0;
+    nextRetryAt = null;
+    if (ws) {
+      try { ws.close(); } catch {}
+      ws = null;
+    }
+    await autoConnect();
+  }
 });
 
 // ── keepalive alarm (15s) ──
 
-chrome.alarms.create(KEEPALIVE_ALARM, { periodInMinutes: 0.25 });
-
 chrome.alarms.onAlarm.addListener(async (alarm) => {
   if (alarm.name === KEEPALIVE_ALARM) {
-    if (currentStatus === "connected") {
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        const ok = await ping();
-        if (!ok) {
-          try { ws.close(); } catch {}
-          onConnectFailed();
-        }
-      } else {
-        onConnectFailed();
-      }
-    }
-    if (currentStatus === "disconnected" || currentStatus === "error") {
-      tryConnect();
-    }
+    await autoConnect();
   }
 });
+
+async function ensureAlarm() {
+  const alarm = await chrome.alarms.get(KEEPALIVE_ALARM);
+  if (!alarm) {
+    chrome.alarms.create(KEEPALIVE_ALARM, { periodInMinutes: 15 / 60 });
+  }
+}
 
 // ── context menu ──
 
