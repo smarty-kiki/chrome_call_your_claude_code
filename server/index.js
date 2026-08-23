@@ -8,7 +8,7 @@ function parseArg(name, fallback) {
   return idx !== -1 ? process.argv[idx + 1] : fallback;
 }
 
-const PORT = parseInt(parseArg("port", "3456"), 10);
+const PORT = parseInt(parseArg("port", "12346"), 10);
 const HOST = parseArg("host", "0.0.0.0");
 const LOG_DIR = parseArg("log-dir", null);
 const TMUX_SESSION = parseArg("session", "claude");

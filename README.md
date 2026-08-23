@@ -41,7 +41,7 @@ node index.js --host 0.0.0.0 --port 12346 --session claude
 | 参数 | 默认值 | 说明 |
 |------|--------|------|
 | `--host` | `0.0.0.0` | 监听地址 |
-| `--port` | `3456` | 监听端口 |
+| `--port` | `12346` | 监听端口 |
 | `--session` | `claude` | 目标 tmux session 名 |
 | `--log-dir` | 无 | 日志输出目录，不指定则只输出到终端 |
 
