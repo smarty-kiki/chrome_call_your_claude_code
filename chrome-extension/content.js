@@ -22,8 +22,22 @@ function getElementSelector(el) {
 
   const parts = [];
   let current = el;
+  let depth = 0;
 
-  while (current && current !== document.body && current !== document.documentElement) {
+  // 通过 parentNode 遍历（含 shadow tree 内部），跨 shadow root 边界时插入 ::shadow 标记
+  while (current && current !== document.body && current !== document.documentElement && depth < 20) {
+    depth++;
+
+    // shadow root 边界：标记后从 host 继续向上
+    if (current.nodeType === Node.DOCUMENT_FRAGMENT_NODE) {
+      if (current.host) {
+        parts.unshift("::shadow");
+        current = current.host;
+        continue;
+      }
+      break;
+    }
+
     let segment = current.tagName.toLowerCase();
 
     if (current.id) {
@@ -49,7 +63,7 @@ function getElementSelector(el) {
     }
 
     parts.unshift(segment);
-    current = current.parentElement;
+    current = current.parentNode;
   }
 
   return parts.join(" > ");
@@ -74,6 +88,30 @@ function buildFullSelector(localSelector, frameIdx) {
 function getIframeSelector(frameIdx) {
   if (frameIdx < 0) return null;
   return `iframe:nth-of-type(${frameIdx + 1})`;
+}
+
+// ── shadow DOM support ──
+
+// 内容脚本 CSS 不会穿透 shadow root，悬停进入 shadow DOM 时把高亮样式注入到对应 root
+const PICKER_HOVER_STYLE = ".feedback-picker-hover{outline:2px dashed #ff7a45;outline-offset:2px;background:rgba(255,122,69,.08)}";
+const styledShadowRoots = new WeakSet();
+
+function ensureShadowPickerStyle(el) {
+  const root = el.getRootNode();
+  if (!(root instanceof ShadowRoot) || styledShadowRoots.has(root)) return;
+  styledShadowRoots.add(root);
+  const style = document.createElement("style");
+  style.textContent = PICKER_HOVER_STYLE;
+  root.prepend(style);
+}
+
+// e.target 会被 retarget 到 shadow host，取 composedPath 中最内层元素
+function getPickTarget(e) {
+  const path = e.composedPath ? e.composedPath() : [e.target];
+  for (const node of path) {
+    if (node && node.nodeType === Node.ELEMENT_NODE) return node;
+  }
+  return null;
 }
 
 // ── highlight ──
@@ -297,9 +335,10 @@ function isPanelElement(el) {
 }
 
 function onPickerMouseOver(e) {
-  const el = e.target;
+  const el = getPickTarget(e);
   if (!el || el === document.body || el === document.documentElement || isPanelElement(el)) return;
 
+  ensureShadowPickerStyle(el);
   if (pickerHoverEl && pickerHoverEl !== el) {
     pickerHoverEl.classList.remove(PICKER_HOVER_CLASS);
   }
@@ -308,7 +347,7 @@ function onPickerMouseOver(e) {
 }
 
 function onPickerClick(e) {
-  const el = e.target;
+  const el = getPickTarget(e);
   if (!el || el === document.body || el === document.documentElement || isPanelElement(el)) return;
 
   e.preventDefault();
@@ -359,7 +398,7 @@ function exitPickerMode() {
 let iframePickerActive = false;
 
 function onIframePickerClick(e) {
-  const el = e.target;
+  const el = getPickTarget(e);
   if (!el || el === document.body || el === document.documentElement) return;
 
   e.preventDefault();
@@ -393,18 +432,28 @@ function exitIframePickerMode() {
   document.removeEventListener("mouseover", onIframeHover, true);
   document.removeEventListener("click", onIframePickerClick, true);
   document.body.removeEventListener("mouseleave", onIframeMouseLeave);
-  document.querySelectorAll(`.${PICKER_HOVER_CLASS}`).forEach(el => el.classList.remove(PICKER_HOVER_CLASS));
+  if (pickerHoverEl) {
+    pickerHoverEl.classList.remove(PICKER_HOVER_CLASS);
+    pickerHoverEl = null;
+  }
 }
 
 function onIframeHover(e) {
-  const el = e.target;
+  const el = getPickTarget(e);
   if (!el || el === document.body || el === document.documentElement) return;
-  document.querySelectorAll(`.${PICKER_HOVER_CLASS}`).forEach(x => x.classList.remove(PICKER_HOVER_CLASS));
+  ensureShadowPickerStyle(el);
+  if (pickerHoverEl && pickerHoverEl !== el) {
+    pickerHoverEl.classList.remove(PICKER_HOVER_CLASS);
+  }
   el.classList.add(PICKER_HOVER_CLASS);
+  pickerHoverEl = el;
 }
 
 function onIframeMouseLeave() {
-  document.querySelectorAll(`.${PICKER_HOVER_CLASS}`).forEach(el => el.classList.remove(PICKER_HOVER_CLASS));
+  if (pickerHoverEl) {
+    pickerHoverEl.classList.remove(PICKER_HOVER_CLASS);
+    pickerHoverEl = null;
+  }
 }
 
 // ── submit ──
