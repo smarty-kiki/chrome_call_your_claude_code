@@ -1,23 +1,35 @@
+"use strict";
+
 const { WebSocketServer } = require("ws");
 const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
+const { render_dashboard, claude_state_label } = require("./dashboard");
 
-function parseArg(name, fallback) {
+function parse_arg(name, fallback) {
   const idx = process.argv.indexOf(`--${name}`);
-  return idx !== -1 ? process.argv[idx + 1] : fallback;
+  return idx !== -1 && process.argv[idx + 1] !== undefined ? process.argv[idx + 1] : fallback;
 }
 
-const PORT = parseInt(parseArg("port", "12346"), 10);
-const HOST = parseArg("host", "0.0.0.0");
-const LOG_DIR = parseArg("log-dir", null);
-const TMUX_SESSION = parseArg("session", "claude");
+const PORT = parseInt(parse_arg("port", "12346"), 10);
+const HOST = parse_arg("host", "0.0.0.0");
+const LOG_DIR = parse_arg("log-dir", null);
+const TMUX_TARGET = parse_arg("session", "claude");
+const POLL_MS = Math.max(300, parseInt(parse_arg("poll", "800"), 10) || 800);
 
-// ── logging ──
+// 任务发出后至少等这么久，期间的「空闲」不判定为完成（等 Claude 真正开始处理）
+const SEND_GRACE_MS = 8000;
+// 发送失败 / 注入未生效后，暂停自动发送的冷却时间
+const RETRY_COOLDOWN_MS = 12000;
 
-const logPath = LOG_DIR ? path.resolve(LOG_DIR, `server-${dateStamp()}.log`) : null;
+// 前台 TTY 时显示看板；非 TTY（管道、CI）退回纯日志模式
+const USE_DASHBOARD = Boolean(process.stdout.isTTY) && process.argv.indexOf("--no-dashboard") === -1;
 
-function dateStamp() {
+// ── 日志 ──
+
+const log_path = LOG_DIR ? path.resolve(LOG_DIR, `server-${date_stamp()}.log`) : null;
+
+function date_stamp() {
   const d = new Date();
   const pad = (n) => String(n).padStart(2, "0");
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
@@ -25,103 +37,342 @@ function dateStamp() {
 
 function log(line) {
   const entry = `${new Date().toISOString()} ${line}`;
-  console.log(entry);
-  if (!logPath) return;
+  if (!USE_DASHBOARD) console.log(entry);
+  if (!log_path) return;
   try {
-    fs.appendFileSync(logPath, entry + "\n", "utf-8");
+    fs.appendFileSync(log_path, entry + "\n", "utf-8");
   } catch {
     try {
-      fs.mkdirSync(path.dirname(logPath), { recursive: true });
-      fs.appendFileSync(logPath, entry + "\n", "utf-8");
+      fs.mkdirSync(path.dirname(log_path), { recursive: true });
+      fs.appendFileSync(log_path, entry + "\n", "utf-8");
     } catch {
-      console.error(`${new Date().toISOString()} [error] failed to write log`);
+      // 日志写不进去不影响主流程
     }
   }
 }
 
-function sendToTmux(prompt) {
+// ── 任务队列与 Claude 状态 ──
+
+const state = {
+  pending: [], // 待完成，FIFO
+  processing: null, // 处理中（同一时间只有一个，Claude 单对话）
+  done: [], // 已完成，最新在前
+  claude: "unknown", // idle | working | waiting_selection | compacting | unavailable | unknown
+  next_task_id: 1,
+  cooldown_until: 0,
+  last_event: "",
+  ticking: false,
+};
+
+function set_event(text) {
+  state.last_event = text;
+  log(`[event] ${text}`);
+}
+
+// 从插件拼好的 prompt 中取出用户填写的「问题描述」，看板上只展示这段
+function extract_description(prompt) {
+  const raw = String(prompt);
+  const match = raw.match(/问题描述[:：][ \t]*\n?([\s\S]*)$/);
+  const desc = (match ? match[1] : raw).trim();
+  if (desc) return desc;
+  const fallback = raw
+    .replace(/\[Call Your Claude\][^\n]*/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return fallback || raw.trim();
+}
+
+function enqueue_task(prompt) {
+  const task = {
+    id: state.next_task_id++,
+    prompt,
+    description: extract_description(prompt),
+    created_at: Date.now(),
+  };
+  state.pending.push(task);
+  return task;
+}
+
+function finish_task(processing) {
+  state.processing = null;
+  state.done.unshift({
+    id: processing.id,
+    description: processing.description,
+    created_at: processing.created_at,
+    sent_at: processing.sent_at,
+    done_at: Date.now(),
+  });
+  if (state.done.length > 200) state.done.length = 200;
+  set_event(`任务 #${processing.id} 已完成`);
+}
+
+function revert_task(processing, reason) {
+  state.processing = null;
+  state.pending.unshift({
+    id: processing.id,
+    prompt: processing.prompt,
+    description: processing.description,
+    created_at: processing.created_at,
+  });
+  state.cooldown_until = Date.now() + RETRY_COOLDOWN_MS;
+  set_event(reason);
+}
+
+// ── tmux ──
+
+function capture_pane() {
+  return new Promise((resolve) => {
+    let out = "";
+    let child;
+    try {
+      child = spawn("tmux", ["capture-pane", "-p", "-J", "-t", TMUX_TARGET]);
+    } catch {
+      resolve(null);
+      return;
+    }
+    child.stdout.on("data", (data) => (out += data));
+    child.on("error", () => resolve(null));
+    child.on("close", (code) => resolve(code === 0 ? out : null));
+  });
+}
+
+function send_to_tmux(prompt) {
   return new Promise((resolve, reject) => {
     const load = spawn("tmux", ["load-buffer", "-"]);
+    load.stdin.on("error", () => {});
     load.stdin.write(prompt);
     load.stdin.end();
 
     load.on("close", (code) => {
       if (code !== 0) return reject(new Error(`tmux load-buffer exited with code ${code}`));
 
-      const paste = spawn("tmux", ["paste-buffer", "-t", TMUX_SESSION]);
+      const paste = spawn("tmux", ["paste-buffer", "-t", TMUX_TARGET]);
       paste.on("close", (code) => {
-        if (code === 0) {
-          const enter = spawn("tmux", ["send-keys", "-t", TMUX_SESSION, "Enter"]);
-          enter.on("close", (code) => {
-            if (code === 0) resolve();
-            else reject(new Error(`tmux send-keys exited with code ${code}`));
-          });
-          enter.on("error", reject);
-        } else {
-          reject(new Error(`tmux paste-buffer exited with code ${code}`));
-        }
+        if (code !== 0) return reject(new Error(`tmux paste-buffer exited with code ${code}`));
+
+        const enter = spawn("tmux", ["send-keys", "-t", TMUX_TARGET, "Enter"]);
+        enter.on("close", (code) => {
+          if (code === 0) resolve();
+          else reject(new Error(`tmux send-keys exited with code ${code}`));
+        });
+        enter.on("error", (err) => reject(new Error(`无法执行 tmux: ${err.message}`)));
       });
-      paste.on("error", reject);
+      paste.on("error", (err) => reject(new Error(`无法执行 tmux: ${err.message}`)));
     });
 
-    load.on("error", (err) => {
-      reject(new Error(`无法执行 tmux: ${err.message}`));
-    });
+    load.on("error", (err) => reject(new Error(`无法执行 tmux: ${err.message}`)));
   });
 }
 
+// ── Claude 对话状态检测（抓 tmux 底部 UI 区域） ──
+
+const SELECTION_RE = /Do you want to proceed\?|Enter to (select|confirm)|Tab to amend|to navigate/i;
+
+function detect_state(screen) {
+  if (screen == null) return "unavailable";
+  const lines = screen.split("\n");
+  const tail = lines.slice(-18).join("\n");
+  if (/Compacting/i.test(tail)) return "compacting";
+  if (SELECTION_RE.test(tail)) return "waiting_selection";
+  if (/esc to interrupt/i.test(tail)) return "working";
+  if (/\? for shortcuts/i.test(tail)) return "idle";
+  // 兜底：空输入框可见且没有任何忙碌/选择迹象，也算空闲
+  // （不同 permission mode 或界面下，状态栏未必出现 ? for shortcuts 的字样）
+  if (lines.slice(-10).some((line) => /^\s*❯\s*$/.test(line))) return "idle";
+  return "unknown";
+}
+
+// 发送后确认 Claude 确实收到了这条消息（屏幕上出现了 prompt 的开头）
+function screen_has_prompt(screen, prompt) {
+  const needle = String(prompt).replace(/\s+/g, " ").trim().slice(0, 24);
+  if (!needle) return false;
+  return screen.replace(/\s+/g, " ").includes(needle);
+}
+
+// ── 调度 ──
+
+async function start_next_task() {
+  const task = state.pending[0];
+  if (!task) return;
+
+  state.processing = {
+    id: task.id,
+    prompt: task.prompt,
+    description: task.description,
+    created_at: task.created_at,
+    sent_at: Date.now(),
+    saw_working: false,
+    prompt_seen: false,
+  };
+  state.pending.shift();
+  render();
+
+  try {
+    await send_to_tmux(task.prompt);
+    set_event(`任务 #${task.id} 已发送给 Claude`);
+  } catch (err) {
+    state.processing = null;
+    state.pending.unshift(task);
+    state.cooldown_until = Date.now() + RETRY_COOLDOWN_MS;
+    set_event(`任务 #${task.id} 发送失败：${err.message}`);
+  }
+}
+
+async function tick() {
+  if (state.ticking) return;
+  state.ticking = true;
+  let finished_this_tick = false;
+
+  try {
+    const screen = await capture_pane();
+    const claude = detect_state(screen);
+    if (claude !== state.claude) {
+      state.claude = claude;
+      set_event(`Claude 状态：${claude_state_label(claude)}`);
+    }
+
+    if (state.processing) {
+      const processing = state.processing;
+      if (claude === "working") processing.saw_working = true;
+      if (!processing.prompt_seen && screen && screen_has_prompt(screen, processing.prompt)) {
+        processing.prompt_seen = true;
+      }
+
+      // 只有明确回到空闲才算处理完成；等待选择、压缩上下文等状态一律不算
+      if (claude === "idle") {
+        const settled = Date.now() - processing.sent_at >= SEND_GRACE_MS;
+        if (processing.saw_working || (settled && processing.prompt_seen)) {
+          // 见过处理态再回空闲，或宽限期后确认 Claude 已收到 prompt，都算完成
+          finish_task(processing);
+          finished_this_tick = true;
+        } else if (settled) {
+          revert_task(processing, `任务 #${processing.id} 发出后未检测到 Claude 接收，退回待完成`);
+        }
+      }
+    }
+
+    const can_send =
+      !finished_this_tick &&
+      !state.processing &&
+      state.pending.length > 0 &&
+      claude === "idle" &&
+      Date.now() >= state.cooldown_until;
+
+    if (can_send) await start_next_task();
+  } catch (err) {
+    log(`[调度] 异常: ${err.message}`);
+  } finally {
+    state.ticking = false;
+    render();
+  }
+}
+
+// ── WebSocket ──
+
 const wss = new WebSocketServer({ host: HOST, port: PORT });
 
+wss.on("error", (err) => {
+  if (USE_DASHBOARD) leave_dashboard();
+  console.error(`启动失败: ${err.message}`);
+  process.exit(1);
+});
+
 wss.on("connection", (ws) => {
-  log("[WebSocket] 客户端已连接");
+  set_event("WebSocket 客户端已连接");
 
-  ws.on("message", async (data) => {
+  ws.on("message", (data) => {
+    let msg;
     try {
-      const msg = JSON.parse(data.toString());
+      msg = JSON.parse(data.toString());
+    } catch {
+      ws.send(JSON.stringify({ type: "error", error: "消息不是合法 JSON" }));
+      return;
+    }
 
-      switch (msg.type) {
-        case "ping":
-          ws.send(JSON.stringify({ type: "pong" }));
-          break;
+    switch (msg.type) {
+      case "ping":
+        ws.send(JSON.stringify({ type: "pong" }));
+        break;
 
-        case "feedback": {
-          const { prompt } = msg || {};
-          const requestId = msg.requestId;
-          if (!prompt || typeof prompt !== "string") {
-            ws.send(JSON.stringify({ type: "feedback_result", requestId, ok: false, error: "缺少 prompt" }));
-            return;
-          }
-
-          log(`[feedback] prompt=${JSON.stringify(prompt).slice(0, 200)}`);
-          log(`[feedback] full prompt:\n${prompt}`);
-
-          try {
-            await sendToTmux(prompt);
-            log("[tmux] 已发送到 tmux");
-            ws.send(JSON.stringify({ type: "feedback_result", requestId, ok: true }));
-          } catch (err) {
-            log(`[tmux] 发送失败: ${err.message}`);
-            ws.send(JSON.stringify({ type: "feedback_result", requestId, ok: false, error: err.message }));
-          }
-          break;
+      case "feedback": {
+        const { requestId } = msg;
+        if (!msg.prompt || typeof msg.prompt !== "string") {
+          ws.send(JSON.stringify({ type: "feedback_result", requestId, ok: false, error: "缺少 prompt" }));
+          return;
         }
-
-        default:
-          ws.send(JSON.stringify({ type: "error", error: `未知消息类型: ${msg.type}` }));
+        const task = enqueue_task(msg.prompt);
+        log(`[feedback] #${task.id} 已入队，描述: ${JSON.stringify(task.description).slice(0, 200)}`);
+        set_event(`收到任务 #${task.id}，进入待完成`);
+        ws.send(JSON.stringify({ type: "feedback_result", requestId, ok: true }));
+        render();
+        break;
       }
-    } catch (err) {
-      ws.send(JSON.stringify({ type: "error", error: err.message }));
+
+      default:
+        ws.send(JSON.stringify({ type: "error", error: `未知消息类型: ${msg.type}` }));
     }
   });
 
-  ws.on("close", () => {
-    log("[WebSocket] 客户端已断开");
-  });
-
-  ws.on("error", (err) => {
-    log(`[WebSocket] 连接错误: ${err.message}`);
-  });
+  ws.on("close", () => set_event("WebSocket 客户端已断开"));
+  ws.on("error", (err) => log(`[WebSocket] 连接错误: ${err.message}`));
 });
 
+// ── 看板 ──
+
+let last_frame = "";
+
+function enter_dashboard() {
+  process.stdout.write("\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H");
+}
+
+function leave_dashboard() {
+  process.stdout.write("\x1b[?25h\x1b[?1049l");
+}
+
+function render() {
+  if (!USE_DASHBOARD) return;
+  const frame = render_dashboard({
+    width: process.stdout.columns || 120,
+    height: process.stdout.rows || 32,
+    host: HOST,
+    port: PORT,
+    tmuxTarget: TMUX_TARGET,
+    claudeState: state.claude,
+    pending: state.pending,
+    processing: state.processing,
+    done: state.done,
+    event: state.last_event,
+  });
+  if (frame === last_frame) return;
+  last_frame = frame;
+  process.stdout.write(frame);
+}
+
+function shutdown() {
+  if (USE_DASHBOARD) leave_dashboard();
+  try {
+    wss.close();
+  } catch {
+    // 忽略
+  }
+  process.exit(0);
+}
+
+process.on("SIGINT", shutdown);
+process.on("SIGTERM", shutdown);
+process.stdout.on("resize", () => {
+  last_frame = "";
+  render();
+});
+
+// ── 启动 ──
+
+if (USE_DASHBOARD) enter_dashboard();
+
 log(`[server] 已启动: ws://${HOST}:${PORT}`);
-log(`[server] 目标 tmux session: ${TMUX_SESSION}`);
+log(`[server] 目标 tmux: ${TMUX_TARGET}`);
+state.last_event = "已启动，等待任务";
+render();
+
+setInterval(tick, POLL_MS);
+tick();

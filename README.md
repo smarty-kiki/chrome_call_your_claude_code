@@ -21,14 +21,22 @@
 ```
 浏览器划词/选元素 → 弹出面板填写描述 → Enter 发送
     ↓
-WebSocket ──→ 服务端拼装 prompt ──→ tmux paste-buffer → Claude Code 终端
+WebSocket ──→ 服务端入队「待完成」
+    ↓
+服务端盯住 Claude Code 的 tmux 画面，等它空闲、上一轮对话真正结束
+    ↓
+tmux paste-buffer → Claude Code 开始处理（处理中）
+    ↓
+回复结束、回到输入框空闲 → 已完成 → 自动发送队列里的下一条
 ```
+
+Claude 在等待权限选择、上下文压缩等状态时不算完成，队列会停在「处理中」等它回到空闲，不会插话打断。发送与完成情况都在服务端的看板里实时可见。
 
 ## 快速开始
 
 ### 1. 启动服务端
 
-在跑着 Claude Code（tmux 会话内）的机器上：
+在跑着 Claude Code（tmux 会话内）的机器上，前台启动：
 
 ```bash
 cd server
@@ -36,14 +44,24 @@ npm install
 node index.js --host 0.0.0.0 --port 12346 --session claude
 ```
 
+启动后终端里直接显示三列看板：
+
+- **待完成**：「待完成」队列，浏览器发来的要求先排在这里
+- **处理中**：当前发给 Claude 的任务（同一时间只有一条）
+- **已完成**：Claude 回复结束的任务
+
+每个任务只显示问题描述，最多两行，超长时保留开头结尾、中间用省略号。`Ctrl+C` 退出。
+
 参数说明：
 
 | 参数 | 默认值 | 说明 |
 |------|--------|------|
 | `--host` | `0.0.0.0` | 监听地址 |
 | `--port` | `12346` | 监听端口 |
-| `--session` | `claude` | 目标 tmux session 名 |
-| `--log-dir` | 无 | 日志输出目录，不指定则只输出到终端 |
+| `--session` | `claude` | 目标 tmux session 名，可写 `会话:窗口` |
+| `--log-dir` | 无 | 日志文件目录，不指定则不落盘 |
+| `--poll` | `800` | 轮询 Claude 画面状态的间隔（毫秒） |
+| `--no-dashboard` | 关 | 不显示看板（非 TTY 环境自动关闭，退回按行输出日志） |
 
 ### 2. 加载 Chrome 插件
 
