@@ -5,6 +5,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 const { render_dashboard, claude_state_label } = require("./dashboard");
+const orcaTerminal = require("./orca_terminal");
 
 function parse_arg(name, fallback) {
   const idx = process.argv.indexOf(`--${name}`);
@@ -15,6 +16,9 @@ const PORT = parseInt(parse_arg("port", "12346"), 10);
 const HOST = parse_arg("host", "0.0.0.0");
 const LOG_DIR = parse_arg("log-dir", null);
 const TMUX_TARGET = parse_arg("session", "claude");
+const ORCA_TERMINAL = parse_arg("orca-terminal", null);
+const ORCA_RUNTIME_FILE = parse_arg("orca-runtime-file", null);
+const TARGET_LABEL = ORCA_TERMINAL ? `Orca 终端 ${ORCA_TERMINAL}` : `tmux ${TMUX_TARGET}`;
 const POLL_MS = Math.max(300, parseInt(parse_arg("poll", "800"), 10) || 800);
 
 // 任务发出后至少等这么久，期间的「空闲」不判定为完成（等 Claude 真正开始处理）
@@ -118,9 +122,26 @@ function revert_task(processing, reason) {
   set_event(reason);
 }
 
-// ── tmux ──
+// ── 终端读写（Orca 终端 / tmux） ──
+
+let last_orca_capture_error = "";
+
+async function capture_orca_screen() {
+  try {
+    const screen = await orcaTerminal.captureScreen(ORCA_TERMINAL, ORCA_RUNTIME_FILE);
+    last_orca_capture_error = "";
+    return screen;
+  } catch (err) {
+    if (last_orca_capture_error !== err.message) {
+      last_orca_capture_error = err.message;
+      log(`[orca] 读取终端失败: ${err.message}`);
+    }
+    return null;
+  }
+}
 
 function capture_pane() {
+  if (ORCA_TERMINAL) return capture_orca_screen();
   return new Promise((resolve) => {
     let out = "";
     let child;
@@ -137,6 +158,7 @@ function capture_pane() {
 }
 
 function send_to_tmux(prompt) {
+  if (ORCA_TERMINAL) return orcaTerminal.sendPrompt(ORCA_TERMINAL, prompt, ORCA_RUNTIME_FILE);
   return new Promise((resolve, reject) => {
     const load = spawn("tmux", ["load-buffer", "-"]);
     load.stdin.on("error", () => {});
@@ -164,7 +186,7 @@ function send_to_tmux(prompt) {
   });
 }
 
-// ── Claude 对话状态检测（抓 tmux 底部 UI 区域） ──
+// ── Claude 对话状态检测（抓终端底部 UI 区域） ──
 
 const SELECTION_RE = /Do you want to proceed\?|Enter to (select|confirm)|Tab to amend|to navigate/i;
 
@@ -336,7 +358,7 @@ function render() {
     height: process.stdout.rows || 32,
     host: HOST,
     port: PORT,
-    tmuxTarget: TMUX_TARGET,
+    tmuxTarget: TARGET_LABEL,
     claudeState: state.claude,
     pending: state.pending,
     processing: state.processing,
@@ -370,7 +392,7 @@ process.stdout.on("resize", () => {
 if (USE_DASHBOARD) enter_dashboard();
 
 log(`[server] 已启动: ws://${HOST}:${PORT}`);
-log(`[server] 目标 tmux: ${TMUX_TARGET}`);
+log(`[server] 目标: ${TARGET_LABEL}`);
 state.last_event = "已启动，等待任务";
 render();
 

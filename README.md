@@ -10,7 +10,7 @@
 
 **精确定位。** 除了划词，还可以按 `Cmd+/`（Windows `Ctrl+/`）进入元素选择模式，鼠标悬停高亮，点击即选中 DOM 元素，CSS 选择器和内容自动填入面板。Claude 知道你在说页面上的哪个按钮、哪个表格。
 
-**直接注入终端。** 服务端通过 tmux 把 prompt 贴进 Claude Code 的交互会话并自动回车，跟你手动打字一样。真正的 "call your claude"。
+**直接注入终端。** 服务端通过 tmux 或 Orca 终端把 prompt 贴进 Claude Code 的交互会话并自动回车，跟你手动打字一样。真正的 "call your claude"。
 
 **跨机器。** 浏览器插件和 WebSocket 服务端分离部署 — 你可以在开发机上跑 Claude Code，在笔记本浏览器上发反馈。
 
@@ -23,9 +23,9 @@
     ↓
 WebSocket ──→ 服务端入队「待完成」
     ↓
-服务端盯住 Claude Code 的 tmux 画面，等它空闲、上一轮对话真正结束
+服务端盯住 Claude Code 的终端画面（tmux 或 Orca），等它空闲、上一轮对话真正结束
     ↓
-tmux paste-buffer → Claude Code 开始处理（处理中）
+tmux paste-buffer / Orca terminal.send → Claude Code 开始处理（处理中）
     ↓
 回复结束、回到输入框空闲 → 已完成 → 自动发送队列里的下一条
 ```
@@ -42,6 +42,9 @@ Claude 在等待权限选择、上下文压缩等状态时不算完成，队列�
 cd server
 npm install
 node index.js --host 0.0.0.0 --port 12346 --session claude
+
+# 或对接 Orca 终端：--orca-terminal <handle>（handle 来自 orca-ide agent launch / terminal create）
+node index.js --host 0.0.0.0 --port 12346 --orca-terminal term_xxx --log-dir /tmp/chrome/
 ```
 
 启动后终端里直接显示三列看板：
@@ -58,7 +61,9 @@ node index.js --host 0.0.0.0 --port 12346 --session claude
 |------|--------|------|
 | `--host` | `0.0.0.0` | 监听地址 |
 | `--port` | `12346` | 监听端口 |
-| `--session` | `claude` | 目标 tmux session 名，可写 `会话:窗口` |
+| `--session` | `claude` | 目标 tmux session 名，可写 `会话:窗口`（未指定 `--orca-terminal` 时生效） |
+| `--orca-terminal` | 无 | 目标 Orca 终端 handle；指定后通过 Orca runtime unix 套接字读屏与发送输入，不再使用 tmux |
+| `--orca-runtime-file` | 自动探测 | Orca 的 `orca-runtime.json` 路径；默认读 `$ORCA_USER_DATA_PATH/orca-runtime.json`，回退 `~/.config/orca/orca-runtime.json` |
 | `--log-dir` | 无 | 日志文件目录，不指定则不落盘 |
 | `--poll` | `800` | 轮询 Claude 画面状态的间隔（毫秒） |
 | `--no-dashboard` | 关 | 不显示看板（非 TTY 环境自动关闭，退回按行输出日志） |
@@ -118,5 +123,6 @@ node index.js --host 0.0.0.0 --port 12346 --session claude
 │   ├── popup.{html,js}     # 插件弹窗 — 快速查看状态、修改地址
 │   └── options.{html,js}   # 配置页
 └── server/                 # WebSocket 服务端
-    └── index.js            # 接收反馈 → 拼装 prompt → 通过 tmux 注入 Claude Code
+    ├── index.js            # 接收反馈 → 拼装 prompt → 通过 tmux / Orca 终端注入 Claude Code
+    └── orca_terminal.js    # Orca 终端后端（runtime unix 套接字：terminal.read / terminal.send）
 ```

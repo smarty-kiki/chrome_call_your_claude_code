@@ -21,7 +21,7 @@ const CLAUDE_STATES = {
   working: { label: "处理中", color: C.cyan },
   waiting_selection: { label: "等待选择", color: C.yellow },
   compacting: { label: "压缩上下文", color: C.magenta },
-  unavailable: { label: "tmux 不可用", color: C.red },
+  unavailable: { label: "终端不可用", color: C.red },
   unknown: { label: "状态未知", color: C.gray },
 };
 
@@ -184,7 +184,7 @@ function render_dashboard(view) {
     render_parts(
       [
         { text: "Call Your Claude", color: C.bold + C.white },
-        { text: `  ws://${view.host}:${view.port} · tmux ${view.tmuxTarget} · Claude `, color: C.gray },
+        { text: `  ws://${view.host}:${view.port} · ${view.tmuxTarget} · Claude `, color: C.gray },
         { text: claude.label, color: C.bold + claude.color },
       ],
       width,

@@ -4,9 +4,9 @@
 
 Call Your Claude — 浏览器划词，一键直达 Claude Code。
 
-用户选中网页内容（划词 / `Cmd+/` 元素选择模式）→ 面板填写问题描述 → Enter 发送 → 服务端把要求放进取队列，等 Claude Code 空闲时经 tmux `paste-buffer` 注入终端并自动回车。
+用户选中网页内容（划词 / `Cmd+/` 元素选择模式）→ 面板填写问题描述 → Enter 发送 → 服务端把要求放进取队列，等 Claude Code 空闲时经 tmux `paste-buffer` 或 Orca 终端 `terminal.send` 注入终端并自动回车。
 
-服务端是**前台看板进程**：直接 `node index.js` 启动后终端里显示三列看板（待完成 / 处理中 / 已完成），同时盯着 Claude Code 的 tmux 画面——只有对话真正结束（回到输入框空闲，而非等待选择、上下文压缩等状态）才自动发送下一条；Claude 开始处理时任务进入「处理中」，回复结束回到空闲后进入「已完成」。
+服务端是**前台看板进程**：直接 `node index.js` 启动后终端里显示三列看板（待完成 / 处理中 / 已完成），同时盯着 Claude Code 的终端画面（tmux pane 或 Orca 终端）——只有对话真正结束（回到输入框空闲，而非等待选择、上下文压缩等状态）才自动发送下一条；Claude 开始处理时任务进入「处理中」，回复结束回到空闲后进入「已完成」。
 
 ## 项目结构与关键文件
 
@@ -19,7 +19,8 @@ Call Your Claude — 浏览器划词，一键直达 Claude Code。
 │   ├── popup.{html,js}     # 插件弹窗 — 连接状态、修改服务端地址
 │   └── options.{html,js}   # 配置页
 └── server/                 # WebSocket 服务端（express + ws）
-    ├── index.js            # 队列调度 + 抓 tmux 画面检测 Claude 状态 + WebSocket 接收任务
+    ├── index.js            # 队列调度 + 抓终端画面检测 Claude 状态 + WebSocket 接收任务
+    ├── orca_terminal.js    # Orca 终端后端：通过 Orca runtime unix 套接字读屏 / 发送输入
     └── dashboard.js        # 前台看板渲染（三列、描述两行、中间省略、CJK 宽度处理）
 ```
 
@@ -34,17 +35,17 @@ cd server && node index.js --port 12346 --session claude
 # 插件修改后无需构建，chrome://extensions → 重新加载扩展即可
 ```
 
-服务端参数：`--host`（默认 `0.0.0.0`）、`--port`（默认 `12346`）、`--session`（默认 `claude`，可写 `会话:窗口`）、`--log-dir`（可选，日志文件目录）、`--poll`（轮询 Claude 画面的间隔，默认 800ms）、`--no-dashboard`（不启用看板）。
+服务端参数：`--host`（默认 `0.0.0.0`）、`--port`（默认 `12346`）、`--session`（默认 `claude`，可写 `会话:窗口`）、`--orca-terminal`（Orca 终端 handle；传入后读写走 Orca runtime 而非 tmux）、`--orca-runtime-file`（可选，Orca 的 `orca-runtime.json` 路径，默认 `$ORCA_USER_DATA_PATH/orca-runtime.json` 或 `~/.config/orca/orca-runtime.json`）、`--log-dir`（可选，日志文件目录）、`--poll`（轮询 Claude 画面的间隔，默认 800ms）、`--no-dashboard`（不启用看板）。
 
 ## 任务调度规则
 
 - 插件发来的 `feedback` 消息直接入队「待完成」，WebSocket 立刻回 `ok`（表示已受理，不代表已发给 Claude）
-- 服务端每 `--poll` 毫秒抓一次目标 tmux pane 的可见画面，按底部 UI 识别 Claude 状态：
+- 服务端每 `--poll` 毫秒抓一次目标终端（tmux pane 或 Orca 终端渲染屏幕）的可见画面，按底部 UI 识别 Claude 状态：
   - 空闲（状态行 `? for shortcuts`，或屏幕上出现空白 `❯` 输入框且无任何忙碌/选择迹象）→ 才允许发送队列里的下一条
   - 处理中（`esc to interrupt`）、等待选择（`Do you want to proceed?` / `Enter to confirm` / `Esc to cancel` 等选择提示）、上下文压缩（`Compacting`）、未知状态 → 都视为未完成，不发送下一条
 - 同一时间只有一个「处理中」任务；发送后要求先观察到 Claude 实际开始处理（或屏幕上出现 prompt 开头），回到空闲才判定完成
 - 发送失败或发出后一直检测不到接收，任务退回「待完成」并进入冷却，不会丢任务
-- tmux 目标不存在时状态显示「tmux 不可用」，任务留在「待完成」等待恢复
+- 终端不可用（tmux 目标不存在 / Orca 终端已退出或连接失败）时状态显示「终端不可用」，任务留在「待完成」等待恢复
 
 ## 版本号维护规则（每次迭代必须遵守）
 
