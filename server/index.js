@@ -188,19 +188,61 @@ function send_to_tmux(prompt) {
 
 // ── Claude 对话状态检测（抓终端底部 UI 区域） ──
 
-const SELECTION_RE = /Do you want to proceed\?|Enter to (select|confirm)|Tab to amend|to navigate/i;
+// 选择/确认弹窗底部的按键提示（Trust 弹窗、权限确认、提问选项等）
+const DIALOG_HINT_RE = /Esc to cancel|Tab to amend|Enter to (select|confirm)|Tab\/Arrow keys to navigate/i;
+// spinner 行：✻ Garnishing… (1m 20s · ↓ 10.2k tokens)，有计时器说明 Claude 正在处理
+const SPINNER_TIMER_RE = /^\s*\S{1,2}\s+.*…\s*\(\d/m;
+// 旧版本忙碌提示
+const WORKING_RE = /esc to interrupt/i;
+// 输入框上下边框
+const BORDER_RE = /^─{10,}$/;
 
 function detect_state(screen) {
   if (screen == null) return "unavailable";
-  const lines = screen.split("\n");
-  const tail = lines.slice(-18).join("\n");
-  if (/Compacting/i.test(tail)) return "compacting";
-  if (SELECTION_RE.test(tail)) return "waiting_selection";
-  if (/esc to interrupt/i.test(tail)) return "working";
-  if (/\? for shortcuts/i.test(tail)) return "idle";
-  // 兜底：空输入框可见且没有任何忙碌/选择迹象，也算空闲
-  // （不同 permission mode 或界面下，状态栏未必出现 ? for shortcuts 的字样）
-  if (lines.slice(-10).some((line) => /^\s*❯\s*$/.test(line))) return "idle";
+  const lines = screen.replace(/\r/g, "").split("\n");
+
+  // 去掉底部空白行：弹窗画面下方会留大片空白，不裁剪会看不到提示行
+  let end = lines.length;
+  while (end > 0 && lines[end - 1].trim() === "") end--;
+  const trimmed = lines.slice(0, end);
+
+  // 选择类弹窗：弹窗专属的按键提示会出现在屏幕最底部
+  // 只看最底部几行非空行，避免对话内容里提到这些文字时被误判
+  const tail_nonempty = [];
+  for (let i = trimmed.length - 1; i >= 0 && tail_nonempty.length < 8; i--) {
+    if (trimmed[i].trim() !== "") tail_nonempty.unshift(trimmed[i]);
+  }
+  if (tail_nonempty.slice(-3).some((line) => DIALOG_HINT_RE.test(line))) return "waiting_selection";
+
+  // 输入框：上下两条长横线夹着 ❯ 输入行
+  let bottom_border = -1;
+  for (let i = trimmed.length - 1; i >= 0; i--) {
+    if (BORDER_RE.test(trimmed[i].trim())) {
+      bottom_border = i;
+      break;
+    }
+  }
+  let top_border = -1;
+  if (bottom_border !== -1) {
+    for (let i = bottom_border - 1; i >= 0; i--) {
+      if (BORDER_RE.test(trimmed[i].trim())) {
+        top_border = i;
+        break;
+      }
+    }
+  }
+  const has_input_box =
+    top_border !== -1 &&
+    trimmed.slice(top_border + 1, bottom_border).some((line) => /^\s*❯/.test(line));
+
+  // 状态区：输入框上边框上方的毗邻几行（spinner / Tip），对话区文本不参与判断
+  const status_block = top_border !== -1 ? trimmed.slice(Math.max(0, top_border - 8), top_border) : trimmed.slice(-8);
+  const spinner_lines = status_block.filter((line) => SPINNER_TIMER_RE.test(line));
+
+  if (spinner_lines.some((line) => /compacting/i.test(line))) return "compacting";
+  if (status_block.some((line) => /^\s*\S{1,2}\s+compacting/i.test(line))) return "compacting";
+  if (spinner_lines.length > 0 || status_block.some((line) => WORKING_RE.test(line))) return "working";
+  if (has_input_box) return "idle";
   return "unknown";
 }
 

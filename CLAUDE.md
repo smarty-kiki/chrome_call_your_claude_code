@@ -49,8 +49,9 @@ node cli/call-claude.js --file src/app.js --json "审查这段代码"
 
 - 插件发来的 `feedback` 消息直接入队「待完成」，WebSocket 立刻回 `ok`（表示已受理，不代表已发给 Claude）
 - 服务端每 `--poll` 毫秒抓一次目标终端（tmux pane 或 Orca 终端渲染屏幕）的可见画面，按底部 UI 识别 Claude 状态：
-  - 空闲（状态行 `? for shortcuts`，或屏幕上出现空白 `❯` 输入框且无任何忙碌/选择迹象）→ 才允许发送队列里的下一条
-  - 处理中（`esc to interrupt`）、等待选择（`Do you want to proceed?` / `Enter to confirm` / `Esc to cancel` 等选择提示）、上下文压缩（`Compacting`）、未知状态 → 都视为未完成，不发送下一条
+  - 空闲（输入框 `❯` 可见且上方状态区没有 spinner 计时行）→ 才允许发送队列里的下一条
+  - 处理中（状态区出现 spinner 计时行，如 `✻ Garnishing… (1m 20s · ↓ 10.2k tokens)`；旧版为 `esc to interrupt`）、等待选择（底部出现弹窗按键提示：`Esc to cancel` / `Tab to amend` / `Enter to confirm` / `Tab/Arrow keys to navigate`）、上下文压缩（spinner 行含 `Compacting`）、未知状态 → 都视为未完成，不发送下一条
+  - 状态区只取输入框上边框上方毗邻几行，弹窗提示只看屏幕最底部非空行，避免对话内容里提到这些文字被误判；底部空白行需先裁掉
 - 同一时间只有一个「处理中」任务；发送后要求先观察到 Claude 实际开始处理（或屏幕上出现 prompt 开头），回到空闲才判定完成
 - 发送失败或发出后一直检测不到接收，任务退回「待完成」并进入冷却，不会丢任务
 - 终端不可用（tmux 目标不存在 / Orca 终端已退出或连接失败）时状态显示「终端不可用」，任务留在「待完成」等待恢复
