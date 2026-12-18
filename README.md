@@ -4,6 +4,8 @@
 
 在任意网页上选中内容，弹出面板描述问题，敲一下回车，Claude Code 的终端里就收到了完整的上下文 prompt — 不用离开浏览器，不用手动 copy/paste。
 
+也提供了命令行工具 `call-claude`，可以把终端里的任务/文件内容以同样的方式提交到服务端队列。
+
 ## 为什么用它
 
 **零切换。** 看网页时遇到问题，选中、描述、发送，Claude Code 立刻拿到页面链接、选中内容和你的问题描述。不需要切窗口、建文件、手拼 prompt。
@@ -94,6 +96,69 @@ node index.js --host 0.0.0.0 --port 12346 --orca-terminal term_xxx --log-dir /tm
 
 面板打开后按 `Esc` 关闭。
 
+### 命令行方式（CLI）
+
+`cli/call-claude.js` 与浏览器扩展走同一条 WebSocket 通道，提交后同样进入服务端「待完成」队列。选择其一加入 `PATH`：
+
+```bash
+# 软链到 PATH（推荐）
+ln -s "$(pwd)/cli/call-claude.js" /usr/local/bin/call-claude
+
+# 或者直接用 node 运行
+node cli/call-claude.js "帮我看看这个报错"
+```
+
+使用示例：
+
+```bash
+# 直接提交问题描述
+call-claude "帮我检查登录接口的错误处理"
+
+# 管道输入会作为「选中内容」
+cat error.log | call-claude "分析一下这个报错"
+
+# 不带问题描述时，管道输入作为「问题描述」
+echo "统计这个目录有多少文件" | call-claude
+
+# 读文件作为选中内容
+call-claude --file src/app.js "帮我审查这段代码"
+
+# 模拟浏览器面板的页面上下文
+call-claude --page-link https://example.com --page-title "示例页" \
+  --selection "页面选中的文本" "这段文字是不是有问题"
+
+# 连接远程服务端
+call-claude --server ws://192.168.1.10:12346 "远程任务"
+
+# JSON 输出（适合脚本集成）
+call-claude --json "帮我跑一下测试"
+```
+
+选项：
+
+| 选项 | 说明 |
+|------|------|
+| `-s, --server <url>` | 服务端地址，默认 `ws://127.0.0.1:12346`，也可设环境变量 `CALL_CLAUDE_SERVER` |
+| `--page-link <url>` | 页面链接 |
+| `--page-title <title>` | 页面标题 |
+| `--element <selector>` | 选中元素选择器 |
+| `--iframe-url <url>` | iframe 链接 |
+| `--iframe-position <sel>` | iframe 在父页面中的位置 |
+| `--iframe-element <sel>` | iframe 内选中元素 |
+| `--selection <text>` | 选中内容（设为 `-` 从标准输入读取） |
+| `-f, --file <path>` | 从文件读取选中内容 |
+| `--timeout <ms>` | 等待服务端响应超时，默认 `10000` |
+| `--json` | 以 JSON 输出结果 |
+| `-h, --help` | 显示帮助 |
+| `-v, --version` | 显示版本 |
+
+配套的 AI Skill 定义在根目录 `SKILL.md`（`name: call-claude`），可软链给 Claude Code 等 Agent 使用：
+
+```bash
+mkdir -p ~/.claude/skills
+ln -s "$(pwd)" ~/.claude/skills/call-claude
+```
+
 ## 发送的 Prompt 结构
 
 ```
@@ -115,6 +180,7 @@ node index.js --host 0.0.0.0 --port 12346 --orca-terminal term_xxx --log-dir /tm
 ## 项目结构
 
 ```
+├── SKILL.md                # AI 助手 Skill 定义（call-claude）
 ├── chrome-extension/       # Chrome 插件
 │   ├── manifest.json
 │   ├── background.js       # Service Worker — WebSocket 客户端、重连、消息路由
@@ -122,6 +188,8 @@ node index.js --host 0.0.0.0 --port 12346 --orca-terminal term_xxx --log-dir /tm
 │   ├── feedback.css        # 面板样式
 │   ├── popup.{html,js}     # 插件弹窗 — 快速查看状态、修改地址
 │   └── options.{html,js}   # 配置页
+├── cli/
+│   └── call-claude.js      # 命令行客户端 — 与插件同协议提交任务到服务端队列
 └── server/                 # WebSocket 服务端
     ├── index.js            # 接收反馈 → 拼装 prompt → 通过 tmux / Orca 终端注入 Claude Code
     └── orca_terminal.js    # Orca 终端后端（runtime unix 套接字：terminal.read / terminal.send）

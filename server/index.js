@@ -325,7 +325,7 @@ wss.on("connection", (ws) => {
         const task = enqueue_task(msg.prompt);
         log(`[feedback] #${task.id} 已入队，描述: ${JSON.stringify(task.description).slice(0, 200)}`);
         set_event(`收到任务 #${task.id}，进入待完成`);
-        ws.send(JSON.stringify({ type: "feedback_result", requestId, ok: true }));
+        ws.send(JSON.stringify({ type: "feedback_result", requestId, ok: true, taskId: task.id }));
         render();
         break;
       }
