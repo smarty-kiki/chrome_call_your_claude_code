@@ -1,5 +1,6 @@
 "use strict";
 
+const http = require("http");
 const { WebSocketServer } = require("ws");
 const fs = require("fs");
 const path = require("path");
@@ -25,6 +26,10 @@ const POLL_MS = Math.max(300, parseInt(parse_arg("poll", "800"), 10) || 800);
 const SEND_GRACE_MS = 8000;
 // 发送失败 / 注入未生效后，暂停自动发送的冷却时间
 const RETRY_COOLDOWN_MS = 12000;
+// 「空闲」（无 spinner 且输入框可见）要在屏幕上稳定这么久才算真处理完：
+// 处理中偶尔有几帧看不到 spinner（工具调用切换、等待后台 agent 等），
+// 只要屏幕内容还在变化（计时、工具输出、子 agent 进度），就仍算处理中
+const IDLE_STABLE_MS = Math.max(4000, POLL_MS * 4);
 
 // 前台 TTY 时显示看板；非 TTY（管道、CI）退回纯日志模式
 const USE_DASHBOARD = Boolean(process.stdout.isTTY) && process.argv.indexOf("--no-dashboard") === -1;
@@ -66,6 +71,8 @@ const state = {
   cooldown_until: 0,
   last_event: "",
   ticking: false,
+  last_screen_sig: null, // 上一帧终端画面（用于判断画面是否还在变化）
+  screen_changed_at: Date.now(),
 };
 
 function set_event(text) {
@@ -246,6 +253,12 @@ function detect_state(screen) {
   return "unknown";
 }
 
+// 判断终端画面是否还在变化：忽略 \r 与行尾空白，避免无意义的抖动
+function screen_signature(screen) {
+  if (screen == null) return null;
+  return screen.replace(/\r/g, "").replace(/[ \t]+$/gm, "").trimEnd();
+}
+
 // 发送后确认 Claude 确实收到了这条消息（屏幕上出现了 prompt 的开头）
 function screen_has_prompt(screen, prompt) {
   const needle = String(prompt).replace(/\s+/g, " ").trim().slice(0, 24);
@@ -289,7 +302,20 @@ async function tick() {
 
   try {
     const screen = await capture_pane();
-    const claude = detect_state(screen);
+    const now = Date.now();
+
+    const screen_sig = screen_signature(screen);
+    if (screen_sig !== state.last_screen_sig) {
+      state.last_screen_sig = screen_sig;
+      state.screen_changed_at = now;
+    }
+
+    const detected = detect_state(screen);
+    // 处理中检测到「空闲」但屏幕还在变化：Claude 其实仍在处理（这一帧只是没看到 spinner），
+    // 不能据此判定完成，也避免状态在看板上乱跳
+    const idle_unstable =
+      detected === "idle" && Boolean(state.processing) && now - state.screen_changed_at < IDLE_STABLE_MS;
+    const claude = idle_unstable ? "working" : detected;
     if (claude !== state.claude) {
       state.claude = claude;
       set_event(`Claude 状态：${claude_state_label(claude)}`);
@@ -297,14 +323,14 @@ async function tick() {
 
     if (state.processing) {
       const processing = state.processing;
-      if (claude === "working") processing.saw_working = true;
+      if (claude === "working" && !idle_unstable) processing.saw_working = true;
       if (!processing.prompt_seen && screen && screen_has_prompt(screen, processing.prompt)) {
         processing.prompt_seen = true;
       }
 
-      // 只有明确回到空闲才算处理完成；等待选择、压缩上下文等状态一律不算
+      // 只有明确回到空闲（且屏幕已稳定）才算处理完成；等待选择、压缩上下文等状态一律不算
       if (claude === "idle") {
-        const settled = Date.now() - processing.sent_at >= SEND_GRACE_MS;
+        const settled = now - processing.sent_at >= SEND_GRACE_MS;
         if (processing.saw_working || (settled && processing.prompt_seen)) {
           // 见过处理态再回空闲，或宽限期后确认 Claude 已收到 prompt，都算完成
           finish_task(processing);
@@ -320,7 +346,7 @@ async function tick() {
       !state.processing &&
       state.pending.length > 0 &&
       claude === "idle" &&
-      Date.now() >= state.cooldown_until;
+      now >= state.cooldown_until;
 
     if (can_send) await start_next_task();
   } catch (err) {
@@ -331,15 +357,89 @@ async function tick() {
   }
 }
 
-// ── WebSocket ──
+// ── HTTP 状态页 + WebSocket（共用同一端口） ──
 
-const wss = new WebSocketServer({ host: HOST, port: PORT });
+const STATUS_HTML_PATH = path.join(__dirname, "status.html");
 
-wss.on("error", (err) => {
+// 状态页只暴露描述与时间字段，不返回完整 prompt
+function public_task(task) {
+  return {
+    id: task.id,
+    description: task.description,
+    created_at: task.created_at,
+    sent_at: task.sent_at || null,
+    done_at: task.done_at || null,
+  };
+}
+
+function build_status_payload() {
+  return {
+    now: Date.now(),
+    ws: `ws://${HOST}:${PORT}`,
+    target: TARGET_LABEL,
+    claude: { state: state.claude, label: claude_state_label(state.claude) },
+    pending: state.pending.map(public_task),
+    processing: state.processing ? public_task(state.processing) : null,
+    done: state.done.map(public_task),
+    event: state.last_event,
+  };
+}
+
+function handle_http(req, res) {
+  let pathname = "/";
+  try {
+    pathname = new URL(req.url, "http://localhost").pathname;
+  } catch {
+    // 非法 URL 按根路径处理
+  }
+
+  if (req.method === "GET" && (pathname === "/" || pathname === "/index.html")) {
+    fs.readFile(STATUS_HTML_PATH, "utf-8", (err, html) => {
+      if (err) {
+        res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
+        res.end(`无法读取状态页: ${err.message}`);
+        return;
+      }
+      res.writeHead(200, {
+        "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "no-store",
+      });
+      res.end(html);
+    });
+    return;
+  }
+
+  if (req.method === "GET" && pathname === "/api/state") {
+    res.writeHead(200, {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+    });
+    res.end(JSON.stringify(build_status_payload()));
+    return;
+  }
+
+  if (pathname === "/favicon.ico") {
+    res.writeHead(204);
+    res.end();
+    return;
+  }
+
+  res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+  res.end("Not Found");
+}
+
+const httpServer = http.createServer(handle_http);
+const wss = new WebSocketServer({ server: httpServer });
+
+httpServer.on("error", (err) => {
   if (USE_DASHBOARD) leave_dashboard();
   console.error(`启动失败: ${err.message}`);
   process.exit(1);
 });
+
+wss.on("error", (err) => log(`[WebSocket] 服务错误: ${err.message}`));
+
+httpServer.listen(PORT, HOST);
 
 wss.on("connection", (ws) => {
   set_event("WebSocket 客户端已连接");
@@ -416,6 +516,7 @@ function shutdown() {
   if (USE_DASHBOARD) leave_dashboard();
   try {
     wss.close();
+    httpServer.close();
   } catch {
     // 忽略
   }
@@ -433,7 +534,7 @@ process.stdout.on("resize", () => {
 
 if (USE_DASHBOARD) enter_dashboard();
 
-log(`[server] 已启动: ws://${HOST}:${PORT}`);
+log(`[server] 已启动: ws://${HOST}:${PORT} · 状态页 http://${HOST}:${PORT}/`);
 log(`[server] 目标: ${TARGET_LABEL}`);
 state.last_event = "已启动，等待任务";
 render();

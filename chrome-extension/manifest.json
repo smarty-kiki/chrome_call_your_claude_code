@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Call Your Claude",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "description": "选中网页内容，一键发给 Claude Code",
   "permissions": ["contextMenus", "storage", "activeTab", "alarms"],
   "host_permissions": ["<all_urls>"],

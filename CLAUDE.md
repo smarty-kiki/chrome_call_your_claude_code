@@ -22,8 +22,9 @@ Call Your Claude — 浏览器划词，一键直达 Claude Code。
 ├── cli/
 │   └── call-claude.js      # 命令行客户端（可执行，无依赖）— 同 WebSocket 协议提交任务，prompt 结构与插件一致
 └── server/                 # WebSocket 服务端（express + ws）
-    ├── index.js            # 队列调度 + 抓终端画面检测 Claude 状态 + WebSocket 接收任务
+    ├── index.js            # 队列调度 + 抓终端画面检测 Claude 状态 + HTTP 状态页 /api/state + WebSocket 接收任务（共用端口）
     ├── orca_terminal.js    # Orca 终端后端：通过 Orca runtime unix 套接字读屏 / 发送输入
+    ├── status.html         # HTTP 状态页（只读三列看板，轮询 /api/state）
     └── dashboard.js        # 前台看板渲染（三列、描述两行、中间省略、CJK 宽度处理）
 ```
 
@@ -35,6 +36,9 @@ cd server && node index.js --port 12346 --session claude
 
 # 非 TTY 环境（管道、CI）自动退回按行输出日志，也可显式 --no-dashboard
 
+# 浏览器查看任务状态页（与 WebSocket 共用 --port，默认 http://127.0.0.1:12346/）
+curl -s http://127.0.0.1:12346/api/state
+
 # 插件修改后无需构建，chrome://extensions → 重新加载扩展即可
 
 # CLI 提交任务（默认连 ws://127.0.0.1:12346，可用 --server / CALL_CLAUDE_SERVER 覆盖）
@@ -45,6 +49,8 @@ node cli/call-claude.js --file src/app.js --json "审查这段代码"
 
 服务端参数：`--host`（默认 `0.0.0.0`）、`--port`（默认 `12346`）、`--session`（默认 `claude`，可写 `会话:窗口`）、`--orca-terminal`（Orca 终端 handle；传入后读写走 Orca runtime 而非 tmux）、`--orca-runtime-file`（可选，Orca 的 `orca-runtime.json` 路径，默认 `$ORCA_USER_DATA_PATH/orca-runtime.json` 或 `~/.config/orca/orca-runtime.json`）、`--log-dir`（可选，日志文件目录）、`--poll`（轮询 Claude 画面的间隔，默认 800ms）、`--no-dashboard`（不启用看板）。
 
+HTTP 状态页与 WebSocket 复用同一端口：`GET /` 返回只读看板页面（`server/status.html`），`GET /api/state` 返回 JSON；接口只暴露任务 id、描述和时间，不返回完整 prompt，也不改变队列状态。插件和 CLI 的 ws 连接地址不变。
+
 ## 任务调度规则
 
 - 插件发来的 `feedback` 消息直接入队「待完成」，WebSocket 立刻回 `ok`（表示已受理，不代表已发给 Claude）
@@ -53,6 +59,7 @@ node cli/call-claude.js --file src/app.js --json "审查这段代码"
   - 处理中（状态区出现 spinner 计时行，如 `✻ Garnishing… (1m 20s · ↓ 10.2k tokens)`；旧版为 `esc to interrupt`）、等待选择（底部出现弹窗按键提示：`Esc to cancel` / `Tab to amend` / `Enter to confirm` / `Tab/Arrow keys to navigate`）、上下文压缩（spinner 行含 `Compacting`）、未知状态 → 都视为未完成，不发送下一条
   - 状态区只取输入框上边框上方毗邻几行，弹窗提示只看屏幕最底部非空行，避免对话内容里提到这些文字被误判；底部空白行需先裁掉
 - 同一时间只有一个「处理中」任务；发送后要求先观察到 Claude 实际开始处理（或屏幕上出现 prompt 开头），回到空闲才判定完成
+- 处理中检测到「空闲」时，还要求终端画面稳定 `IDLE_STABLE_MS`（默认 `max(4000, poll×4)`）没有变化才算真正完成：Claude 在工具调用切换、等待后台 agent 等阶段偶尔会有几帧看不到 spinner，只要画面仍在变化（计时、工具输出、子 agent 进度）就视为仍在处理中，不判定完成也不改变状态；避免任务没跑完就被标成「已完成」
 - 发送失败或发出后一直检测不到接收，任务退回「待完成」并进入冷却，不会丢任务
 - 终端不可用（tmux 目标不存在 / Orca 终端已退出或连接失败）时状态显示「终端不可用」，任务留在「待完成」等待恢复
 
